@@ -45,8 +45,8 @@ jobs:
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: My Ad Blocker v1.0.${{ github.run_number }}
+          tag_name: v1.1.${{ github.run_number }}
+          name: My Ad Blocker v1.1.${{ github.run_number }}
           body: |
             Automated build of **My Ad Blocker** (per-app DNS-only ad blocker for Android / Motorola Edge 60 Pro).
             Download `app-debug.apk` below to install on your phone.

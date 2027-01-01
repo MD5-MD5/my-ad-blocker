@@ -43,9 +43,21 @@ class AdBlockerApp : Application() {
 
         createNotificationChannel()
 
-        // Warm up default ad blocklist immediately
+        // Warm up default ad blocklist immediately and fetch any missing enabled community lists
         appScope.launch {
             blocklists.reloadMatcher()
+            val enabled = preferences.current.enabledRemoteLists
+            val statuses = blocklists.listStatuses.value
+            val missing = enabled.filter { statuses[it]?.isDownloaded != true }
+            if (missing.isNotEmpty()) {
+                missing.forEach { listId ->
+                    com.myapps.adblocker.data.COMMUNITY_BLOCKLISTS
+                        .find { it.id == listId }
+                        ?.let { meta -> blocklists.updateRemoteList(meta) }
+                }
+                dnsCache.clear()
+                blocklists.reloadMatcher()
+            }
         }
     }
 

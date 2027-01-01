@@ -258,6 +258,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.vpnError.value = null
     }
 
+    fun notify(message: String) {
+        _messages.tryEmit(message)
+    }
+
     private fun reloadVpn() {
         val intent = Intent(app, AdBlockVpnService::class.java).apply {
             action = AdBlockVpnService.ACTION_RELOAD

@@ -102,6 +102,18 @@ class AppPreferences(context: Context) {
     val current: AppSettingsSnapshot
         get() = _state.value
 
+    init {
+        if (!prefs.getBoolean(KEY_V11_LIST_DEFAULTS, false)) {
+            val existing = prefs.getStringSet(KEY_ENABLED_REMOTE_LISTS, emptySet())?.toMutableSet() ?: mutableSetOf()
+            existing.addAll(DEFAULT_REMOTE_LISTS)
+            prefs.edit()
+                .putStringSet(KEY_ENABLED_REMOTE_LISTS, existing)
+                .putBoolean(KEY_V11_LIST_DEFAULTS, true)
+                .apply()
+            _state.value = readSnapshot()
+        }
+    }
+
     private fun readSnapshot(): AppSettingsSnapshot {
         val blockModeName = prefs.getString(KEY_BLOCK_MODE, DnsCodec.BlockMode.UNSPECIFIED_IP.name)
         val blockMode = runCatching { DnsCodec.BlockMode.valueOf(blockModeName!!) }
@@ -118,7 +130,7 @@ class AppPreferences(context: Context) {
             userAllowDomains = prefs.getStringSet(KEY_USER_ALLOW, emptySet())?.toSet() ?: emptySet(),
             userBlockDomains = prefs.getStringSet(KEY_USER_BLOCK, emptySet())?.toSet() ?: emptySet(),
             bundledListEnabled = prefs.getBoolean(KEY_BUNDLED_ENABLED, true),
-            enabledRemoteLists = prefs.getStringSet(KEY_ENABLED_REMOTE_LISTS, emptySet())?.toSet() ?: emptySet(),
+            enabledRemoteLists = prefs.getStringSet(KEY_ENABLED_REMOTE_LISTS, DEFAULT_REMOTE_LISTS)?.toSet() ?: DEFAULT_REMOTE_LISTS,
             blockMode = blockMode,
             upstreamDnsMode = upstreamMode,
             customDnsServer = prefs.getString(KEY_CUSTOM_DNS, "1.1.1.1") ?: "1.1.1.1",
@@ -239,5 +251,7 @@ class AppPreferences(context: Context) {
         private const val KEY_APP_ATTRIBUTION = "app_attribution"
         private const val KEY_START_ON_BOOT = "start_on_boot"
         private const val KEY_SHOW_SYSTEM_APPS = "show_system_apps"
+        private const val KEY_V11_LIST_DEFAULTS = "v11_list_defaults_applied"
+        val DEFAULT_REMOTE_LISTS = setOf("adaway", "peter_lowe", "oisd_small")
     }
 }

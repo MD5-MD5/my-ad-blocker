@@ -5,8 +5,11 @@
 
 # Google Ads / AdMob / DoubleClick
 doubleclick.net
+admob.com
+2mdn.net
 googlesyndication.com
 googleadservices.com
+google-analytics.com
 adservice.google.com
 adservice.google.co.in
 pagead.l.google.com
@@ -498,3 +501,49 @@ yieldlove.com
 yieldmanager.com
 zemanta.com
 zzhc.vnet.cn
+
+# Additional SSPs / Ad-Tech & India Mobile Ad Endpoints
+adsystem.com
+aps.amazon-adsystem.com
+aax-us-east.amazon-adsystem.com
+indexww.com
+sascdn.com
+clmbtech.com
+id5-sync.com
+liadm.com
+prebid.cloud
+bidr.io
+ad-stir.com
+ads-img.mozilla.org
+c.evidon.com
+mobileads.indiatimes.com
+ads.indiatimes.com
+ad.doubleclick.net
+adserver.adtech.advertising.com
+advertising.com
+adtech.de
+smartadserver.de
+pub.doubleverify.com
+csi.gstatic.com
+securemetrics.apple.com
+metrics.icloud.com
+analytics.edgesuite.net
+telemetry.dropbox.com
+events.data.microsoft.com
+mobile.events.data.microsoft.com
+
+# DNS-over-HTTPS (DoH) bypass prevention for selected apps
+# Forces embedded WebViews & ad SDKs to use the filtered DNS instead of bypassing it
+dns.google
+dns.google.com
+cloudflare-dns.com
+chrome.cloudflare-dns.com
+mozilla.cloudflare-dns.com
+one.one.one.one
+dns.quad9.net
+dns9.quad9.net
+dns10.quad9.net
+dns11.quad9.net
+doh.dns.sb
+doh.opendns.com
+doh.cleanbrowsing.org
