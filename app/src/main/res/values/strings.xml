@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">My Ad Blocker</string>
+    <string name="qs_tile_label">Ad Shield</string>
+    <string name="vpn_channel_name">Ad Shield Status</string>
+    <string name="vpn_channel_description">Shows when per-app ad blocking is active or paused.</string>
+</resources>
