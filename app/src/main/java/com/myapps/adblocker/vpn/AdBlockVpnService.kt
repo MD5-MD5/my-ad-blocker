@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -15,6 +17,7 @@ import android.os.ParcelFileDescriptor
 import androidx.core.app.NotificationCompat
 import com.myapps.adblocker.AdBlockerApp
 import com.myapps.adblocker.R
+import com.myapps.adblocker.data.ShieldMode
 import com.myapps.adblocker.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,16 +30,22 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Selective per-app DNS-only local VPN sinkhole.
+ * Dual-mode, battery-optimized local VPN service:
  *
- * Only apps explicitly enabled by the user are routed via `addAllowedApplication`,
- * and only virtual DNS IP traffic (/32 for IPv4, /128 for IPv6) enters the TUN interface.
- * All regular HTTPS, video, gaming, VoIP, banking, and download traffic flows directly
- * over Wi-Fi / 5G so every non-ad feature works normally at full speed.
+ * 1. `AD_SHIELD` mode (DNS-only):
+ *    Routes ONLY virtual DNS IPs (/32 IPv4, /128 IPv6) for Ad-Blocked apps (+ DNS kill for No-Internet apps).
+ *    All regular HTTPS, video, calls, gaming, UPI/banking traffic bypasses the TUN completely.
+ *    Uses a shrinking worker pool (0 idle threads when phone sleeps!) and NetworkCallback-cached DNS.
+ *
+ * 2. `INTERNET_CUTOFF` mode (Full Sinkhole):
+ *    Routes ALL traffic (0.0.0.0/0 and ::/0) ONLY for apps marked `No Internet`, silently dropping
+ *    every packet inside a single blocking kernel `read()` loop (zero leaks, near-0% battery).
  */
 class AdBlockVpnService : VpnService() {
 
@@ -46,24 +55,39 @@ class AdBlockVpnService : VpnService() {
     private val isLoopRunning = AtomicBoolean(false)
     private val writeLock = Any()
 
+    private var connectivityManager: ConnectivityManager? = null
     private var vpnInterface: ParcelFileDescriptor? = null
     private var readerThread: Thread? = null
     private var workerPool: ExecutorService? = null
     private var engine: AdBlockEngine? = null
     private var resumeRunnable: Runnable? = null
+    private var networkCallbackRegistered = false
+    private var lastNotificationSignature: String = ""
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            engine?.updateNetworkDns(linkProperties)
+        }
+
+        override fun onAvailable(network: Network) {
+            val props = runCatching { connectivityManager?.getLinkProperties(network) }.getOrNull()
+            engine?.updateNetworkDns(props)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
-        val cm = getSystemService(ConnectivityManager::class.java)
+        connectivityManager = getSystemService(ConnectivityManager::class.java)
         engine = AdBlockEngine(
             vpnService = this,
-            connectivityManager = cm,
+            connectivityManager = connectivityManager,
             prefs = app.preferences,
             blocklists = app.blocklists,
             logStore = app.logStore,
             installedApps = app.installedApps,
             dnsCache = app.dnsCache
         )
+        registerNetworkCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -74,14 +98,16 @@ class AdBlockVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_PAUSE_15M -> {
-                pauseForMinutes(15)
+                if (app.preferences.current.shieldMode == ShieldMode.AD_SHIELD) {
+                    pauseForMinutes(15)
+                }
                 return START_STICKY
             }
             ACTION_RESUME -> {
                 cancelScheduledResume()
                 app.preferences.setPauseUntilMs(0L)
                 app.dnsCache.clear()
-                updateNotification()
+                updateNotification(force = true)
                 return START_STICKY
             }
             ACTION_RELOAD -> {
@@ -104,45 +130,69 @@ class AdBlockVpnService : VpnService() {
     }
 
     private fun startOrRebuildVpn() {
-        val selected = app.preferences.current.selectedPackages
-        if (selected.isEmpty()) {
-            app.vpnError.value = "Select at least one app to protect."
+        val settings = app.preferences.current
+        val mode = settings.shieldMode
+
+        val targetPackages = when (mode) {
+            ShieldMode.AD_SHIELD -> settings.selectedPackages + settings.internetBlockedPackages
+            ShieldMode.INTERNET_CUTOFF -> settings.internetBlockedPackages
+        }
+
+        if (targetPackages.isEmpty()) {
+            app.vpnError.value = if (mode == ShieldMode.INTERNET_CUTOFF) {
+                "Mark at least one app as No Internet first."
+            } else {
+                "Select at least one app to protect."
+            }
             app.preferences.setShieldEnabled(false)
             stopVpn()
             return
         }
 
-        // Move to foreground promptly to satisfy Android 14/15/16 FGS limits
-        val initialNotification = buildNotification(selected.size, app.preferences.current.pauseUntilMs)
+        // Move to foreground promptly for Android 14/15/16 FGS requirements
+        val initialNotification = buildNotification(mode, targetPackages.size, settings.pauseUntilMs)
         startForegroundCompat(initialNotification)
 
         val builder = Builder()
             .setSession("My Ad Blocker")
             .setMtu(1500)
-            .addAddress(VPN_ADDR_V4, 30)
-            .addDnsServer(VPN_DNS_V4)
-            .addRoute(VPN_DNS_V4, 32)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
         }
 
-        // Add IPv6 virtual DNS route so IPv6-capable apps on Jio/Airtel 5G also filter cleanly
-        runCatching {
+        if (mode == ShieldMode.INTERNET_CUTOFF) {
+            // Full sinkhole: 100% of IPv4 + IPv6 + TCP + UDP + DNS traffic dropped in kernel read loop
             builder
-                .addAddress(VPN_ADDR_V6, 126)
-                .addDnsServer(VPN_DNS_V6)
-                .addRoute(VPN_DNS_V6, 128)
+                .addAddress("10.215.216.1", 32)
+                .addRoute("0.0.0.0", 0)
+            runCatching {
+                builder
+                    .addAddress("fd00:1:fd00:2::1", 128)
+                    .addRoute("::", 0)
+            }
+        } else {
+            // DNS-only routing: all non-ad traffic flows directly over Wi-Fi/5G at full speed
+            builder
+                .addAddress(VPN_ADDR_V4, 30)
+                .addDnsServer(VPN_DNS_V4)
+                .addRoute(VPN_DNS_V4, 32)
+            runCatching {
+                builder
+                    .addAddress(VPN_ADDR_V6, 126)
+                    .addDnsServer(VPN_DNS_V6)
+                    .addRoute(VPN_DNS_V6, 128)
+            }
         }
 
         var addedCount = 0
-        for (pkg in selected) {
+        for (pkg in targetPackages) {
             if (pkg == packageName) continue
             try {
                 builder.addAllowedApplication(pkg)
                 addedCount++
             } catch (_: PackageManager.NameNotFoundException) {
-                // App was uninstalled — skip gracefully
+                // App uninstalled — skip gracefully
             }
         }
 
@@ -156,7 +206,7 @@ class AdBlockVpnService : VpnService() {
         val newInterface = try {
             builder.establish()
         } catch (e: Exception) {
-            app.vpnError.value = "Could not start Ad Shield: ${e.message ?: "VPN permission denied"}"
+            app.vpnError.value = "Could not start shield: ${e.message ?: "VPN permission denied"}"
             app.preferences.setShieldEnabled(false)
             stopVpn()
             return
@@ -169,28 +219,73 @@ class AdBlockVpnService : VpnService() {
             return
         }
 
-        // Stop previous reader cleanly before swapping tunnel
         stopReaderLoop()
         runCatching { vpnInterface?.close() }
 
         vpnInterface = newInterface
         app.vpnError.value = null
+        app.vpnActiveMode.value = mode
         app.vpnProtectedCount.value = addedCount
         app.vpnRunning.value = true
 
-        updateNotification()
-        startReaderLoop(newInterface)
+        updateNotification(force = true)
+
+        if (mode == ShieldMode.INTERNET_CUTOFF) {
+            startSinkholeLoop(newInterface)
+        } else {
+            engine?.refreshNetworkDnsIfStale()
+            startDnsReaderLoop(newInterface)
+        }
     }
 
-    private fun startReaderLoop(tun: ParcelFileDescriptor) {
+    /**
+     * Ultra-low battery full sinkhole loop: sleeps inside kernel `read()` until a blocked app
+     * tries to send a packet, then drops it with zero allocations and zero socket activity.
+     */
+    private fun startSinkholeLoop(tun: ParcelFileDescriptor) {
         isLoopRunning.set(true)
-        val pool = Executors.newFixedThreadPool(MAX_DNS_WORKERS)
+        readerThread = Thread({
+            val buffer = ByteArray(4096)
+            try {
+                FileInputStream(tun.fileDescriptor).use { input ->
+                    while (isLoopRunning.get()) {
+                        val length = input.read(buffer)
+                        if (length < 0) break
+                        // Silently drop all packets from cut-off apps so they back off cleanly
+                    }
+                }
+            } catch (_: Exception) {
+                // Expected on TUN close
+            } finally {
+                isLoopRunning.set(false)
+            }
+        }, "AdBlock-Sinkhole").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /**
+     * Battery-optimized DNS reader loop with a shrinking thread pool (0 idle threads when phone sleeps).
+     */
+    private fun startDnsReaderLoop(tun: ParcelFileDescriptor) {
+        isLoopRunning.set(true)
+        val pool = ThreadPoolExecutor(
+            MAX_DNS_WORKERS,
+            MAX_DNS_WORKERS,
+            IDLE_WORKER_TIMEOUT_SEC,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(64),
+            ThreadPoolExecutor.DiscardPolicy()
+        ).apply {
+            allowCoreThreadTimeOut(true)
+        }
         workerPool = pool
 
         readerThread = Thread({
             val input = FileInputStream(tun.fileDescriptor)
             val output = FileOutputStream(tun.fileDescriptor)
-            val packetBuffer = ByteArray(32767)
+            val packetBuffer = ByteArray(4096)
 
             try {
                 while (isLoopRunning.get()) {
@@ -211,7 +306,7 @@ class AdBlockVpnService : VpnService() {
                             }
                         }
                         is PacketCodec.ParsedPacket.Tcp -> {
-                            // Immediately reset DNS-over-TCP so apps fall back to UDP instantaneously
+                            // Immediate TCP RST so DNS-over-TCP falls back to UDP without hanging
                             if (parsed.dstPort == AdBlockEngine.DNS_PORT) {
                                 val rst = PacketCodec.buildTcpResetResponse(parsed)
                                 if (rst != null && isLoopRunning.get()) {
@@ -246,13 +341,13 @@ class AdBlockVpnService : VpnService() {
         val until = System.currentTimeMillis() + minutes * 60_000L
         app.preferences.setPauseUntilMs(until)
         app.dnsCache.clear()
-        updateNotification()
+        updateNotification(force = true)
 
         val runnable = Runnable {
             if (app.preferences.current.shieldEnabled) {
                 app.preferences.setPauseUntilMs(0L)
                 app.dnsCache.clear()
-                updateNotification()
+                updateNotification(force = true)
             }
         }
         resumeRunnable = runnable
@@ -275,12 +370,30 @@ class AdBlockVpnService : VpnService() {
     private fun stopVpn() {
         cancelScheduledResume()
         stopReaderLoop()
+        app.logStore.flushStatsToDisk()
         runCatching { vpnInterface?.close() }
         vpnInterface = null
         app.vpnRunning.value = false
         app.vpnProtectedCount.value = 0
+        lastNotificationSignature = ""
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun registerNetworkCallback() {
+        if (networkCallbackRegistered) return
+        val cm = connectivityManager ?: return
+        runCatching {
+            cm.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        if (!networkCallbackRegistered) return
+        val cm = connectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(networkCallback) }
+        networkCallbackRegistered = false
     }
 
     private fun startForegroundCompat(notification: Notification) {
@@ -295,14 +408,19 @@ class AdBlockVpnService : VpnService() {
         }
     }
 
-    private fun updateNotification() {
-        val manager = getSystemService(NotificationManager::class.java) ?: return
+    private fun updateNotification(force: Boolean = false) {
+        val mode = app.vpnActiveMode.value
         val count = app.vpnProtectedCount.value
         val pauseUntil = app.preferences.current.pauseUntilMs
-        manager.notify(NOTIFICATION_ID, buildNotification(count, pauseUntil))
+        val signature = "${mode.name}|$count|$pauseUntil"
+        if (!force && signature == lastNotificationSignature) return
+        lastNotificationSignature = signature
+
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        manager.notify(NOTIFICATION_ID, buildNotification(mode, count, pauseUntil))
     }
 
-    private fun buildNotification(protectedCount: Int, pauseUntilMs: Long): Notification {
+    private fun buildNotification(mode: ShieldMode, protectedCount: Int, pauseUntilMs: Long): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -317,17 +435,25 @@ class AdBlockVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val now = System.currentTimeMillis()
-        val isPaused = pauseUntilMs > now
-
+        val appWord = if (protectedCount == 1) "app" else "apps"
         val builder = NotificationCompat.Builder(this, AdBlockerApp.CHANNEL_VPN_STATUS)
             .setSmallIcon(R.drawable.ic_shield_tile)
             .setOngoing(true)
+            .setSilent(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
 
-        if (isPaused) {
+        if (mode == ShieldMode.INTERNET_CUTOFF) {
+            builder
+                .setContentTitle("Internet Cutoff active • $protectedCount $appWord")
+                .setContentText("Wi-Fi & mobile data completely blocked for safety")
+                .addAction(0, "Stop", stopIntent)
+            return builder.build()
+        }
+
+        val now = System.currentTimeMillis()
+        if (pauseUntilMs > now) {
             val formatted = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(pauseUntilMs))
             val resumeIntent = PendingIntent.getService(
                 this,
@@ -337,7 +463,7 @@ class AdBlockVpnService : VpnService() {
             )
             builder
                 .setContentTitle("Ad Shield paused until $formatted")
-                .setContentText("Ads temporarily allowed on $protectedCount apps")
+                .setContentText("Ads temporarily allowed on $protectedCount $appWord")
                 .addAction(0, "Resume", resumeIntent)
                 .addAction(0, "Stop", stopIntent)
         } else {
@@ -347,10 +473,9 @@ class AdBlockVpnService : VpnService() {
                 Intent(this, AdBlockVpnService::class.java).apply { action = ACTION_PAUSE_15M },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val appWord = if (protectedCount == 1) "app" else "apps"
             builder
                 .setContentTitle("Ad Shield active • $protectedCount $appWord")
-                .setContentText("Blocking ads only — all other features run directly")
+                .setContentText("Ultra-low battery DNS filter running")
                 .addAction(0, "Pause 15m", pauseIntent)
                 .addAction(0, "Stop", stopIntent)
         }
@@ -367,6 +492,8 @@ class AdBlockVpnService : VpnService() {
     override fun onDestroy() {
         cancelScheduledResume()
         stopReaderLoop()
+        unregisterNetworkCallback()
+        app.logStore.flushStatsToDisk()
         runCatching { vpnInterface?.close() }
         vpnInterface = null
         app.vpnRunning.value = false
@@ -388,6 +515,7 @@ class AdBlockVpnService : VpnService() {
         const val VPN_DNS_V6 = "fd00:1:fd00:1::2"
 
         private const val NOTIFICATION_ID = 4201
-        private const val MAX_DNS_WORKERS = 16
+        private const val MAX_DNS_WORKERS = 8
+        private const val IDLE_WORKER_TIMEOUT_SEC = 25L
     }
 }

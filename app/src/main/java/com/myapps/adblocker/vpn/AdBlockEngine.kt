@@ -1,6 +1,7 @@
 package com.myapps.adblocker.vpn
 
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.VpnService
 import android.os.Build
 import android.os.Process
@@ -17,8 +18,11 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 
 /**
- * Handles individual DNS packets: domain matching, block responses, caching,
- * app attribution (API 29+), and protected upstream DNS forwarding.
+ * Battery-optimized DNS packet processor:
+ * - Zero-regex domain matching (`evaluateNormalized`)
+ * - Cached upstream network DNS servers (zero per-packet ConnectivityManager IPC)
+ * - Skips UID attribution IPC when screen/UI is backgrounded and no per-app overrides are active
+ * - Supports per-app Strict Meta/promo ad blocking (e.g. OLX) and per-app DNS kill switch
  */
 class AdBlockEngine(
     private val vpnService: VpnService,
@@ -36,6 +40,43 @@ class AdBlockEngine(
         AdBlockVpnService.VPN_ADDR_V6
     )
 
+    @Volatile
+    private var cachedNetworkDns: List<InetAddress> = emptyList()
+
+    @Volatile
+    private var lastNetworkDnsRefreshMs: Long = 0L
+
+    private val fallbackAutoServers: List<InetAddress> by lazy {
+        UpstreamDnsMode.AUTO.servers.mapNotNull { runCatching { InetAddress.getByName(it) }.getOrNull() }
+    }
+
+    /**
+     * Called by AdBlockVpnService's NetworkCallback when Wi-Fi/5G changes.
+     */
+    fun updateNetworkDns(linkProperties: LinkProperties?) {
+        val resolved = ArrayList<InetAddress>(4)
+        linkProperties?.dnsServers?.forEach { addr ->
+            val host = addr.hostAddress?.substringBefore('%') ?: return@forEach
+            if (host !in virtualDnsIps && !addr.isLoopbackAddress && !addr.isAnyLocalAddress) {
+                resolved.add(addr)
+            }
+        }
+        cachedNetworkDns = resolved
+        lastNetworkDnsRefreshMs = System.currentTimeMillis()
+    }
+
+    fun refreshNetworkDnsIfStale() {
+        val now = System.currentTimeMillis()
+        if (cachedNetworkDns.isNotEmpty() && now - lastNetworkDnsRefreshMs < NETWORK_DNS_TTL_MS) {
+            return
+        }
+        val cm = connectivityManager ?: return
+        runCatching {
+            val active = cm.activeNetwork
+            updateNetworkDns(active?.let { cm.getLinkProperties(it) })
+        }
+    }
+
     fun processUdpDnsPacket(udp: PacketCodec.UdpPacket): ByteArray? {
         if (udp.dstPort != DNS_PORT || udp.payloadLength < 12) return null
 
@@ -46,17 +87,43 @@ class AdBlockEngine(
         val now = System.currentTimeMillis()
         val isPaused = settings.pauseUntilMs > now
 
-        val (pkgName, appLabel) = if (settings.appAttributionEnabled) {
+        // Battery optimization: only query ConnectivityManager.getConnectionOwnerUid when needed
+        val needsUidLookup = settings.internetBlockedPackages.isNotEmpty() ||
+            settings.strictAdPackages.isNotEmpty() ||
+            (settings.appAttributionEnabled && logStore.isUiActive)
+
+        val (pkgName, appLabel) = if (needsUidLookup) {
             resolveAppForUdp(udp)
         } else {
             null to null
         }
 
-        // If temporarily paused (e.g. user wants to watch a rewarded ad), allow everything cleanly
-        val decision = if (isPaused) {
-            DomainMatcher.Decision.ALLOWED
-        } else {
-            blocklists.matcher.value.evaluate(question.domain)
+        // Complete DNS cutoff for apps set to NO_INTERNET while running in Ad Shield mode
+        val isNoInternetApp = pkgName != null && pkgName in settings.internetBlockedPackages
+        if (isNoInternetApp) {
+            logStore.record(
+                domain = question.domain,
+                queryType = question.typeLabel,
+                decision = DomainMatcher.Decision.BLOCKED,
+                packageName = pkgName,
+                appLabel = appLabel
+            )
+            val blockedDns = DnsCodec.buildBlockedResponse(
+                request = udp.payload,
+                reqOffset = udp.payloadOffset,
+                question = question,
+                mode = DnsCodec.BlockMode.NXDOMAIN,
+                ttlSeconds = 60
+            )
+            return PacketCodec.buildUdpResponse(udp, blockedDns)
+        }
+
+        val matcher = blocklists.matcher.value
+        val decision = when {
+            isPaused -> DomainMatcher.Decision.ALLOWED
+            pkgName != null && pkgName in settings.strictAdPackages && matcher.isStrictAppAdDomain(question.domain) ->
+                DomainMatcher.Decision.BLOCKED
+            else -> matcher.evaluateNormalized(question.domain)
         }
 
         if (decision == DomainMatcher.Decision.BLOCKED) {
@@ -76,7 +143,7 @@ class AdBlockEngine(
             return PacketCodec.buildUdpResponse(udp, blockedDns)
         }
 
-        // Fast cache hit for allowed domains
+        // Fast cache hit (zero radio/socket wakeup!)
         dnsCache.get(question.domain, question.qType, question.transactionId, now)?.let { cached ->
             logStore.record(
                 domain = question.domain,
@@ -113,36 +180,21 @@ class AdBlockEngine(
     }
 
     private fun resolveUpstreamServers(mode: UpstreamDnsMode, customServer: String): List<InetAddress> {
-        val candidates = LinkedHashSet<String>()
-
-        when (mode) {
+        return when (mode) {
             UpstreamDnsMode.AUTO -> {
-                // Prefer active Wi-Fi/5G network DNS first so carrier CDNs, routers & captive portals work
-                runCatching {
-                    val active = connectivityManager?.activeNetwork
-                    val linkProps = if (active != null) connectivityManager.getLinkProperties(active) else null
-                    linkProps?.dnsServers?.forEach { addr ->
-                        val host = addr.hostAddress?.substringBefore('%') ?: return@forEach
-                        if (host !in virtualDnsIps && !addr.isLoopbackAddress && !addr.isAnyLocalAddress) {
-                            candidates.add(host)
-                        }
-                    }
-                }
-                candidates.addAll(UpstreamDnsMode.AUTO.servers)
+                refreshNetworkDnsIfStale()
+                val netDns = cachedNetworkDns
+                if (netDns.isEmpty()) fallbackAutoServers else netDns + fallbackAutoServers
             }
             UpstreamDnsMode.CUSTOM -> {
+                val list = ArrayList<InetAddress>(2)
                 if (customServer.isNotBlank() && customServer !in virtualDnsIps) {
-                    candidates.add(customServer.trim())
+                    runCatching { InetAddress.getByName(customServer.trim()) }.getOrNull()?.let { list.add(it) }
                 }
-                candidates.add("1.1.1.1")
+                fallbackAutoServers.firstOrNull()?.let { list.add(it) }
+                list
             }
-            else -> {
-                candidates.addAll(mode.servers)
-            }
-        }
-
-        return candidates.mapNotNull { host ->
-            runCatching { InetAddress.getByName(host) }.getOrNull()
+            else -> mode.servers.mapNotNull { runCatching { InetAddress.getByName(it) }.getOrNull() }
         }
     }
 
@@ -152,7 +204,7 @@ class AdBlockEngine(
         customServer: String
     ): ByteArray? {
         val servers = resolveUpstreamServers(mode, customServer)
-        val recvBuffer = ByteArray(4096)
+        val recvBuffer = ByteArray(2048)
 
         for (server in servers) {
             var socket: DatagramSocket? = null
@@ -200,6 +252,7 @@ class AdBlockEngine(
 
     companion object {
         const val DNS_PORT = 53
-        private const val UPSTREAM_TIMEOUT_MS = 2_000
+        private const val UPSTREAM_TIMEOUT_MS = 1_500
+        private const val NETWORK_DNS_TTL_MS = 120_000L
     }
 }

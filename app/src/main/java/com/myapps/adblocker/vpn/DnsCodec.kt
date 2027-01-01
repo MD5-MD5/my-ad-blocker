@@ -142,7 +142,7 @@ object DnsCodec {
     /**
      * Extracts minimum TTL (in seconds) across answer records of a DNS response for caching.
      */
-    fun extractMinTtl(response: ByteArray, length: Int = response.size, maxTtl: Int = 120): Int {
+    fun extractMinTtl(response: ByteArray, length: Int = response.size, maxTtl: Int = 600): Int {
         if (length < 12) return 0
         val rcode = response[3].toInt() and 0x0F
         if (rcode != RCODE_NOERROR) return 0

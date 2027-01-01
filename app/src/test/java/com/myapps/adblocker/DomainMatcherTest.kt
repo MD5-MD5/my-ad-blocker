@@ -50,4 +50,19 @@ class DomainMatcherTest {
         assertNull(DomainMatcher.parseFilterLine("youtube.com#@#.ytd-ad"))
         assertNull(DomainMatcher.parseFilterLine("reddit.com#?#.promoted"))
     }
+
+    @Test
+    fun `strict app ad domains match Meta Audience Network and respect user allow`() {
+        val matcher = DomainMatcher(
+            userAllow = setOf("scontent.xx.fbcdn.net"),
+            safeAllow = setOf("graph.facebook.com")
+        )
+        assertEquals(DomainMatcher.Decision.SAFE_ALLOWED, matcher.evaluateNormalized("graph.facebook.com"))
+        assertEquals(true, matcher.isStrictAppAdDomain("graph.facebook.com"))
+        assertEquals(true, matcher.isStrictAppAdDomain("video.xx.fbcdn.net"))
+        assertEquals(true, matcher.isStrictAppAdDomain("eu1-spiky.clevertap-prod.com"))
+        assertEquals(true, matcher.isStrictAppAdDomain("tracking.olx.in"))
+        assertEquals(false, matcher.isStrictAppAdDomain("scontent.xx.fbcdn.net")) // overridden by userAllow
+        assertEquals(false, matcher.isStrictAppAdDomain("api.olx.in"))
+    }
 }

@@ -27,17 +27,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,18 +65,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.myapps.adblocker.data.AppProtectionMode
 import com.myapps.adblocker.data.InstalledAppInfo
+import com.myapps.adblocker.data.ShieldMode
 import com.myapps.adblocker.ui.MainViewModel
 import com.myapps.adblocker.ui.theme.ShieldAmber
 import com.myapps.adblocker.ui.theme.ShieldEmerald
+import com.myapps.adblocker.ui.theme.ShieldRed
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 private enum class AppFilter(val label: String) {
     ALL("All"),
-    PROTECTED("Protected"),
-    UNPROTECTED("Unprotected"),
+    AD_BLOCK("Ads Blocked"),
+    NO_INTERNET("No Internet"),
     SYSTEM("System")
 }
 
@@ -97,16 +103,16 @@ fun AppsScreen(
     var filter by rememberSaveable { mutableStateOf(AppFilter.ALL) }
 
     val now = System.currentTimeMillis()
-    val isPaused = vpnRunning && prefs.pauseUntilMs > now
+    val isPaused = vpnRunning && prefs.shieldMode == ShieldMode.AD_SHIELD && prefs.pauseUntilMs > now
 
-    val filteredApps = remember(apps, prefs.selectedPackages, searchQuery, filter) {
+    val filteredApps = remember(apps, prefs.selectedPackages, prefs.internetBlockedPackages, searchQuery, filter) {
         val q = searchQuery.trim().lowercase(Locale.ROOT)
         apps.filter { app ->
-            val selected = app.packageName in prefs.selectedPackages
+            val mode = prefs.modeFor(app.packageName)
             val passesFilter = when (filter) {
-                AppFilter.ALL -> !app.isSystemApp || selected
-                AppFilter.PROTECTED -> selected
-                AppFilter.UNPROTECTED -> !app.isSystemApp && !selected
+                AppFilter.ALL -> !app.isSystemApp || mode != AppProtectionMode.OFF
+                AppFilter.AD_BLOCK -> mode == AppProtectionMode.AD_BLOCK
+                AppFilter.NO_INTERNET -> mode == AppProtectionMode.NO_INTERNET
                 AppFilter.SYSTEM -> app.isSystemApp
             }
             if (!passesFilter) return@filter false
@@ -125,17 +131,54 @@ fun AppsScreen(
             HeroShieldCard(
                 running = vpnRunning,
                 paused = isPaused,
+                shieldMode = prefs.shieldMode,
                 pauseUntilMs = prefs.pauseUntilMs,
-                selectedCount = prefs.selectedPackages.size,
+                adAppsCount = prefs.selectedPackages.size,
+                cutoffAppsCount = prefs.internetBlockedPackages.size,
                 blockedToday = stats.blockedToday,
                 ruleCount = matcher.totalBlockCount,
                 onToggleShield = onToggleShield,
+                onSelectMode = { viewModel.setShieldMode(it) },
                 onPause = { viewModel.pause15Minutes() },
                 onResume = { viewModel.resumeShield() }
             )
         }
 
-        if (privateDnsActive) {
+        if (prefs.shieldMode == ShieldMode.AD_SHIELD && prefs.internetBlockedPackages.isNotEmpty()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = ShieldRed.copy(alpha = 0.12f)),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.WifiOff, null, tint = ShieldRed, modifier = Modifier.size(22.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${prefs.internetBlockedPackages.size} app(s) set to No Internet",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Ad Shield blocks their DNS only. Switch to Internet Cutoff for 100% full raw-IP/IPv4/IPv6 cutoff.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(onClick = { viewModel.setShieldMode(ShieldMode.INTERNET_CUTOFF) }) {
+                            Text("Cutoff")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (privateDnsActive && prefs.shieldMode == ShieldMode.AD_SHIELD) {
             item {
                 Card(
                     colors = CardDefaults.cardColors(
@@ -189,7 +232,7 @@ fun AppsScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Search apps to block ads in...") },
+                placeholder = { Text("Search apps...") },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
@@ -212,10 +255,10 @@ fun AppsScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 AppFilter.entries.forEach { option ->
-                    val label = if (option == AppFilter.PROTECTED) {
-                        "${option.label} (${prefs.selectedPackages.size})"
-                    } else {
-                        option.label
+                    val label = when (option) {
+                        AppFilter.AD_BLOCK -> "Ads (${prefs.selectedPackages.size})"
+                        AppFilter.NO_INTERNET -> "No Internet (${prefs.internetBlockedPackages.size})"
+                        else -> option.label
                     }
                     FilterChip(
                         selected = filter == option,
@@ -228,7 +271,7 @@ fun AppsScreen(
 
         item {
             Text(
-                text = "Toggle ON only the apps where you want ads blocked. Unselected apps stay untouched, and non-ad traffic runs directly.",
+                text = "Set each app to Off, Ads (blocks ad domains), or No Net (complete internet cutoff). For apps like OLX, enable + Meta ads.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 4.dp)
@@ -255,10 +298,10 @@ fun AppsScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (filter == AppFilter.PROTECTED) {
-                            "No apps selected yet. Switch to All and pick an app."
-                        } else {
-                            "No matching apps found."
+                        text = when (filter) {
+                            AppFilter.AD_BLOCK -> "No apps set to Ads yet."
+                            AppFilter.NO_INTERNET -> "No apps cut off from internet yet."
+                            else -> "No matching apps found."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -267,14 +310,19 @@ fun AppsScreen(
             }
         } else {
             items(filteredApps, key = { it.packageName }) { appInfo ->
-                val isSelected = appInfo.packageName in prefs.selectedPackages
+                val mode = prefs.modeFor(appInfo.packageName)
+                val strictAds = appInfo.packageName in prefs.strictAdPackages
                 val blockedCount = stats.perAppBlocked[appInfo.packageName] ?: 0L
                 AppRowCard(
                     app = appInfo,
-                    selected = isSelected,
+                    mode = mode,
+                    strictAds = strictAds,
                     blockedCount = blockedCount,
-                    onToggle = { enabled ->
-                        viewModel.toggleAppProtection(appInfo.packageName, enabled)
+                    onModeSelected = { newMode ->
+                        viewModel.setAppMode(appInfo.packageName, newMode)
+                    },
+                    onToggleStrictAds = { enabled ->
+                        viewModel.setStrictAdsEnabled(appInfo.packageName, enabled)
                     }
                 )
             }
@@ -288,37 +336,42 @@ fun AppsScreen(
 private fun HeroShieldCard(
     running: Boolean,
     paused: Boolean,
+    shieldMode: ShieldMode,
     pauseUntilMs: Long,
-    selectedCount: Int,
+    adAppsCount: Int,
+    cutoffAppsCount: Int,
     blockedToday: Long,
     ruleCount: Int,
     onToggleShield: (Boolean) -> Unit,
+    onSelectMode: (ShieldMode) -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit
 ) {
+    val isCutoffMode = shieldMode == ShieldMode.INTERNET_CUTOFF
     val accent = when {
         paused -> ShieldAmber
+        running && isCutoffMode -> ShieldRed
         running -> ShieldEmerald
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
+    val pauseFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val statusText = when {
-        paused -> {
-            val formatted = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(pauseUntilMs))
-            "Paused until $formatted"
-        }
-        running -> "Protecting $selectedCount ${if (selectedCount == 1) "app" else "apps"}"
-        selectedCount == 0 -> "Select apps below to start"
-        else -> "Shield is off • $selectedCount ready"
+        paused -> "Paused until ${pauseFormat.format(Date(pauseUntilMs))}"
+        running && isCutoffMode -> "Blocking ALL internet on $cutoffAppsCount ${if (cutoffAppsCount == 1) "app" else "apps"}"
+        running -> "Protecting $adAppsCount ad-blocked • $cutoffAppsCount offline"
+        isCutoffMode && cutoffAppsCount == 0 -> "Mark apps as No Net to start"
+        !isCutoffMode && adAppsCount == 0 && cutoffAppsCount == 0 -> "Select apps below to start"
+        else -> "Shield is off • tap switch to activate"
     }
 
     Card(
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (running && !paused) {
-                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-            } else {
-                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+            containerColor = when {
+                running && isCutoffMode -> ShieldRed.copy(alpha = 0.14f)
+                running && !paused -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
             }
         )
     ) {
@@ -335,10 +388,10 @@ private fun HeroShieldCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Shield,
+                        imageVector = if (isCutoffMode) Icons.Rounded.WifiOff else Icons.Rounded.Shield,
                         contentDescription = null,
                         tint = accent,
-                        modifier = Modifier.size(30.dp)
+                        modifier = Modifier.size(28.dp)
                     )
                 }
 
@@ -348,8 +401,9 @@ private fun HeroShieldCard(
                     Text(
                         text = when {
                             paused -> "Ad Shield Paused"
+                            running && isCutoffMode -> "Internet Cutoff Active"
                             running -> "Ad Shield Active"
-                            else -> "Ad Shield Off"
+                            else -> "${shieldMode.label} Off"
                         },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
@@ -367,19 +421,47 @@ private fun HeroShieldCard(
                 )
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
+
+            // Mode switcher: DNS-only Ad Shield vs 100% full Internet Cutoff sinkhole
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = !isCutoffMode,
+                    onClick = { onSelectMode(ShieldMode.AD_SHIELD) },
+                    label = { Text("Ad Shield") },
+                    leadingIcon = { Icon(Icons.Rounded.Shield, null, Modifier.size(16.dp)) },
+                    modifier = Modifier.weight(1f)
+                )
+                FilterChip(
+                    selected = isCutoffMode,
+                    onClick = { onSelectMode(ShieldMode.INTERNET_CUTOFF) },
+                    label = { Text("Internet Cutoff") },
+                    leadingIcon = { Icon(Icons.Rounded.WifiOff, null, Modifier.size(16.dp)) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ShieldRed.copy(alpha = 0.22f),
+                        selectedLabelColor = ShieldRed,
+                        selectedLeadingIconColor = ShieldRed
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                StatPill("Apps", "$selectedCount", Modifier.weight(1f))
+                StatPill("Ads / Net", "$adAppsCount / $cutoffAppsCount", Modifier.weight(1f))
                 StatPill("Blocked", formatCount(blockedToday), Modifier.weight(1f))
                 StatPill("Rules", formatCount(ruleCount.toLong()), Modifier.weight(1f))
             }
 
-            if (running) {
-                Spacer(Modifier.height(12.dp))
+            if (running && !isCutoffMode) {
+                Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
@@ -389,23 +471,15 @@ private fun HeroShieldCard(
                             onClick = onResume,
                             label = { Text("Resume now") },
                             leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.PlayArrow,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp))
                             }
                         )
                     } else {
                         AssistChip(
                             onClick = onPause,
-                            label = { Text("Pause 15 min (watch rewarded ad)") },
+                            label = { Text("Pause 15 min") },
                             leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.Pause,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                Icon(Icons.Rounded.Pause, null, Modifier.size(18.dp))
                             }
                         )
                     }
@@ -443,9 +517,11 @@ private fun StatPill(label: String, value: String, modifier: Modifier = Modifier
 @Composable
 private fun AppRowCard(
     app: InstalledAppInfo,
-    selected: Boolean,
+    mode: AppProtectionMode,
+    strictAds: Boolean,
     blockedCount: Long,
-    onToggle: (Boolean) -> Unit
+    onModeSelected: (AppProtectionMode) -> Unit,
+    onToggleStrictAds: (Boolean) -> Unit
 ) {
     val iconBitmap = remember(app.packageName) {
         drawableToBitmap(app.icon)
@@ -454,83 +530,129 @@ private fun AppRowCard(
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (selected) {
-                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.30f)
-            } else {
-                MaterialTheme.colorScheme.surface
+            containerColor = when (mode) {
+                AppProtectionMode.NO_INTERNET -> ShieldRed.copy(alpha = 0.10f)
+                AppProtectionMode.AD_BLOCK -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+                AppProtectionMode.OFF -> MaterialTheme.colorScheme.surface
             }
         )
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
-            if (iconBitmap != null) {
-                Image(
-                    bitmap = iconBitmap.asImageBitmap(),
-                    contentDescription = app.label,
-                    modifier = Modifier
-                        .size(42.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(42.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Rounded.Android, contentDescription = null)
-                }
-            }
-
-            Spacer(Modifier.width(12.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = app.label,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = app.packageName,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (iconBitmap != null) {
+                    Image(
+                        bitmap = iconBitmap.asImageBitmap(),
+                        contentDescription = app.label,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
                     )
-                    if (blockedCount > 0) {
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = ShieldEmerald.copy(alpha = 0.16f)
-                        ) {
-                            Text(
-                                text = "$blockedCount blocked",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF047857),
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Android, contentDescription = null)
+                    }
+                }
+
+                Spacer(Modifier.width(12.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = app.label,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = app.packageName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (blockedCount > 0) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = ShieldEmerald.copy(alpha = 0.16f)
+                            ) {
+                                Text(
+                                    text = "$blockedCount blocked",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFF047857),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.height(8.dp))
 
-            Switch(
-                checked = selected,
-                onCheckedChange = onToggle
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = mode == AppProtectionMode.OFF,
+                    onClick = { onModeSelected(AppProtectionMode.OFF) },
+                    label = { Text("Off") }
+                )
+                FilterChip(
+                    selected = mode == AppProtectionMode.AD_BLOCK,
+                    onClick = { onModeSelected(AppProtectionMode.AD_BLOCK) },
+                    label = { Text("Ads") },
+                    leadingIcon = if (mode == AppProtectionMode.AD_BLOCK) {
+                        { Icon(Icons.Rounded.Shield, null, Modifier.size(16.dp)) }
+                    } else null
+                )
+                FilterChip(
+                    selected = mode == AppProtectionMode.NO_INTERNET,
+                    onClick = { onModeSelected(AppProtectionMode.NO_INTERNET) },
+                    label = { Text("No Net") },
+                    leadingIcon = if (mode == AppProtectionMode.NO_INTERNET) {
+                        { Icon(Icons.Rounded.WifiOff, null, Modifier.size(16.dp)) }
+                    } else null,
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = ShieldRed.copy(alpha = 0.22f),
+                        selectedLabelColor = ShieldRed,
+                        selectedLeadingIconColor = ShieldRed
+                    )
+                )
+                if (mode == AppProtectionMode.AD_BLOCK) {
+                    FilterChip(
+                        selected = strictAds,
+                        onClick = { onToggleStrictAds(!strictAds) },
+                        label = { Text("+ Meta ads") },
+                        leadingIcon = if (strictAds) {
+                            { Icon(Icons.Rounded.Block, null, Modifier.size(15.dp)) }
+                        } else null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = ShieldAmber.copy(alpha = 0.22f),
+                            selectedLabelColor = ShieldAmber,
+                            selectedLeadingIconColor = ShieldAmber
+                        )
+                    )
+                }
+            }
         }
     }
 }

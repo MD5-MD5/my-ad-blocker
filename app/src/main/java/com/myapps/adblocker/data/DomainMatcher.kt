@@ -33,6 +33,14 @@ class DomainMatcher(
 
     fun evaluate(rawDomain: String): Decision {
         val domain = normalizeDomain(rawDomain) ?: return Decision.ALLOWED
+        return evaluateNormalized(domain)
+    }
+
+    /**
+     * Fast path for pre-normalized lowercase DNS query names (avoids regex overhead per packet).
+     */
+    fun evaluateNormalized(domain: String): Decision {
+        if (domain.isEmpty()) return Decision.ALLOWED
         if (matchesDomainOrParent(domain, userAllow)) return Decision.USER_ALLOWED
         if (matchesDomainOrParent(domain, userBlock)) return Decision.BLOCKED
         if (matchesDomainOrParent(domain, safeAllow)) return Decision.SAFE_ALLOWED
@@ -41,9 +49,28 @@ class DomainMatcher(
         return Decision.ALLOWED
     }
 
+    /**
+     * Checks whether a domain belongs to Meta Audience Network / aggressive promo trackers
+     * when the user explicitly enables Strict Ad Mode for a specific app (e.g. OLX).
+     */
+    fun isStrictAppAdDomain(domain: String): Boolean {
+        if (matchesDomainOrParent(domain, userAllow)) return false
+        return matchesDomainOrParent(domain, STRICT_APP_AD_DOMAINS)
+    }
+
     companion object {
         private val INVALID_IPS = setOf("0.0.0.0", "127.0.0.1", "::", "::1", "localhost", "localhost.localdomain")
         private val DOMAIN_REGEX = Regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+        val STRICT_APP_AD_DOMAINS = setOf(
+            "graph.facebook.com",
+            "web.facebook.com",
+            "video.xx.fbcdn.net",
+            "scontent.xx.fbcdn.net",
+            "external.xx.fbcdn.net",
+            "fbcdn.net",
+            "clevertap-prod.com",
+            "tracking.olx.in"
+        )
 
         fun matchesDomainOrParent(domain: String, set: Set<String>): Boolean {
             if (set.isEmpty()) return false

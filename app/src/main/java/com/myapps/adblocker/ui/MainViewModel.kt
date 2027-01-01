@@ -26,6 +26,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as AdBlockerApp
     val preferences = app.preferences.state
     val vpnRunning = app.vpnRunning
+    val vpnActiveMode = app.vpnActiveMode
     val vpnProtectedCount = app.vpnProtectedCount
     val vpnError = app.vpnError
     val logs = app.logStore.logs
@@ -82,8 +83,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun prepareVpnIntent(): Intent? = VpnService.prepare(app)
 
     fun startVpnService() {
-        if (app.preferences.current.selectedPackages.isEmpty()) {
-            _messages.tryEmit("Select at least one app below to turn on Ad Shield.")
+        val current = app.preferences.current
+        if (!current.hasAnySelectedApp) {
+            _messages.tryEmit("Choose at least one app below (Ads or No Internet).")
+            return
+        }
+        if (current.shieldMode == com.myapps.adblocker.data.ShieldMode.INTERNET_CUTOFF &&
+            current.internetBlockedPackages.isEmpty()
+        ) {
+            _messages.tryEmit("Mark at least one app as No Internet first.")
             return
         }
         val intent = Intent(app, AdBlockVpnService::class.java).apply {
@@ -97,6 +105,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             action = AdBlockVpnService.ACTION_STOP
         }
         runCatching { app.startService(intent) }
+    }
+
+    fun setShieldMode(mode: com.myapps.adblocker.data.ShieldMode) {
+        app.preferences.setShieldMode(mode)
+        app.dnsCache.clear()
+        if (app.vpnRunning.value) {
+            val current = app.preferences.current
+            if (mode == com.myapps.adblocker.data.ShieldMode.INTERNET_CUTOFF &&
+                current.internetBlockedPackages.isEmpty()
+            ) {
+                stopVpnService()
+                _messages.tryEmit("Mark at least one app as No Internet, then turn shield ON.")
+            } else {
+                reloadVpn()
+                _messages.tryEmit("Switched to ${mode.label} mode.")
+            }
+        }
     }
 
     fun pause15Minutes() {
@@ -117,16 +142,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _messages.tryEmit("Ad Shield resumed.")
     }
 
-    fun toggleAppProtection(packageName: String, enabled: Boolean) {
-        app.preferences.setAppSelected(packageName, enabled)
+    fun setAppMode(packageName: String, mode: com.myapps.adblocker.data.AppProtectionMode) {
+        app.preferences.setAppProtectionMode(packageName, mode)
+        app.dnsCache.clear()
         if (app.vpnRunning.value) {
-            if (app.preferences.current.selectedPackages.isEmpty()) {
+            val current = app.preferences.current
+            val stillHasTargets = when (current.shieldMode) {
+                com.myapps.adblocker.data.ShieldMode.AD_SHIELD -> current.hasAnySelectedApp
+                com.myapps.adblocker.data.ShieldMode.INTERNET_CUTOFF -> current.internetBlockedPackages.isNotEmpty()
+            }
+            if (!stillHasTargets) {
                 stopVpnService()
-                _messages.tryEmit("No apps selected — Ad Shield turned off.")
+                _messages.tryEmit("No apps left in this mode — shield turned off.")
             } else {
                 reloadVpn()
             }
         }
+    }
+
+    fun setStrictAdsEnabled(packageName: String, enabled: Boolean) {
+        app.preferences.setStrictAdsEnabled(packageName, enabled)
+        app.dnsCache.clear()
+        if (enabled) {
+            _messages.tryEmit("Meta & promo ads blocked for this app.")
+        }
+    }
+
+    fun toggleAppProtection(packageName: String, enabled: Boolean) {
+        setAppMode(
+            packageName,
+            if (enabled) com.myapps.adblocker.data.AppProtectionMode.AD_BLOCK
+            else com.myapps.adblocker.data.AppProtectionMode.OFF
+        )
     }
 
     fun allowDomain(rawDomain: String) {

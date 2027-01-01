@@ -214,16 +214,17 @@ fun SettingsScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "How this keeps apps working normally",
+                        text = "How battery optimization & safety work",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "• Only DNS lookups for your selected apps enter the local filter.\n" +
-                            "• Regular HTTPS, video, calls, gaming, UPI/banking, and downloads go straight over Wi-Fi / 5G.\n" +
-                            "• Blocks third-party ad networks (AdMob, DoubleClick, Unity Ads, AppLovin, InMobi, ironSource, Taboola, etc.).\n" +
-                            "• Limitation: Ads served from the exact same domain as regular content (e.g., YouTube or Instagram in-feed video ads) cannot be separated by DNS alone. Android also allows only one active VPN at a time.",
+                        text = "• Ad Shield (DNS-only): Only DNS queries enter the filter. Video, calls, gaming, banking & downloads go straight over Wi-Fi / 5G.\n" +
+                            "• Internet Cutoff (Full Sinkhole): Drops 100% of IPv4, IPv6, TCP, UDP, and DNS packets for No Net apps with zero leaks and near-0% battery.\n" +
+                            "• + Meta ads toggle: Blocks Meta Audience Network (graph.facebook.com / fbcdn.net), CleverTap & OLX tracking only for apps where you enable it.\n" +
+                            "• Battery optimizations: 1024-entry DNS cache (10m max TTL), NetworkCallback-cached DNS (no per-packet IPC), shrinking 0-idle worker pool, background log throttling & 60s disk writes.\n" +
+                            "• Note: Android allows only one active VPN at a time, and same-domain ads (e.g. YouTube) cannot be split by DNS alone.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

@@ -36,7 +36,7 @@ class AdBlockTileService : TileService() {
 
         // Cannot show VPN permission dialog from tile; open MainActivity if needed
         val prepareIntent = VpnService.prepare(this)
-        if (prepareIntent != null || app.preferences.current.selectedPackages.isEmpty()) {
+        if (prepareIntent != null || !app.preferences.current.hasAnySelectedApp) {
             val launch = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -48,16 +48,25 @@ class AdBlockTileService : TileService() {
             action = AdBlockVpnService.ACTION_START
         }
         ContextCompat.startForegroundService(this, startIntent)
-        updateTileState(active = true, subtitle = "${app.preferences.current.selectedPackages.size} apps")
+        val count = app.preferences.current.let {
+            if (it.shieldMode == com.myapps.adblocker.data.ShieldMode.INTERNET_CUTOFF) {
+                it.internetBlockedPackages.size
+            } else {
+                it.selectedPackages.size + it.internetBlockedPackages.size
+            }
+        }
+        updateTileState(active = true, subtitle = "$count apps")
     }
 
     private fun refreshTile() {
         val app = application as AdBlockerApp
         val active = app.vpnRunning.value
-        val count = app.preferences.current.selectedPackages.size
+        val mode = app.vpnActiveMode.value
+        val count = app.vpnProtectedCount.value
         val subtitle = when {
+            active && mode == com.myapps.adblocker.data.ShieldMode.INTERNET_CUTOFF -> "Cutoff: $count"
             active && app.preferences.current.pauseUntilMs > System.currentTimeMillis() -> "Paused"
-            active -> "$count apps"
+            active -> "Ads: $count"
             else -> "Off"
         }
         updateTileState(active, subtitle)

@@ -3,7 +3,7 @@ package com.myapps.adblocker.vpn
 /**
  * Small bounded LRU cache for allowed DNS responses respecting upstream TTL.
  */
-class DnsCache(private val maxEntries: Int = 512) {
+class DnsCache(private val maxEntries: Int = 1024) {
 
     private data class Entry(val response: ByteArray, val expiresAtMs: Long)
 

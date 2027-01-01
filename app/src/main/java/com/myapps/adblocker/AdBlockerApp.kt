@@ -25,12 +25,13 @@ class AdBlockerApp : Application() {
         private set
     lateinit var installedApps: InstalledAppsRepository
         private set
-    val dnsCache = DnsCache(maxEntries = 512)
+    val dnsCache = DnsCache(maxEntries = 1024)
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** Live status emitted by AdBlockVpnService for UI & Quick Settings tile */
     val vpnRunning = MutableStateFlow(false)
+    val vpnActiveMode = MutableStateFlow(com.myapps.adblocker.data.ShieldMode.AD_SHIELD)
     val vpnProtectedCount = MutableStateFlow(0)
     val vpnError = MutableStateFlow<String?>(null)
 

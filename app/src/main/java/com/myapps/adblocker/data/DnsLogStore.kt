@@ -36,6 +36,17 @@ class DnsLogStore(context: Context) {
     private var allowedToday: Long = 0L
     private val perAppBlocked = mutableMapOf<String, Long>()
     private var lastPersistMs: Long = 0L
+    private var lastUiEmitMs: Long = 0L
+    @Volatile
+    var isUiActive: Boolean = false
+        set(value) {
+            field = value
+            if (value) {
+                flushUiSnapshot()
+            } else {
+                flushStatsToDisk()
+            }
+        }
 
     private val _logs = MutableStateFlow<List<DnsLogEntry>>(emptyList())
     val logs: StateFlow<List<DnsLogEntry>> = _logs.asStateFlow()
@@ -70,8 +81,8 @@ class DnsLogStore(context: Context) {
             appLabel = appLabel
         )
 
-        val snapshotLogs: List<DnsLogEntry>
-        val snapshotStats: DnsStats
+        var snapshotLogs: List<DnsLogEntry>? = null
+        var snapshotStats: DnsStats? = null
         var shouldPersist = false
         val daySnapshot: String
         val bSnapshot: Long
@@ -101,28 +112,28 @@ class DnsLogStore(context: Context) {
                 entries.removeLast()
             }
 
-            snapshotLogs = entries.toList()
-            snapshotStats = DnsStats(
-                blockedToday = blockedToday,
-                allowedToday = allowedToday,
-                perAppBlocked = perAppBlocked.toMap()
-            )
+            // Battery optimization: avoid copying 500-entry list & map when UI is closed/screen off
+            if (isUiActive && now - lastUiEmitMs >= UI_THROTTLE_MS) {
+                lastUiEmitMs = now
+                snapshotLogs = entries.toList()
+                snapshotStats = DnsStats(
+                    blockedToday = blockedToday,
+                    allowedToday = allowedToday,
+                    perAppBlocked = perAppBlocked.toMap()
+                )
+            }
 
-            if (shouldPersist || now - lastPersistMs > 10_000L) {
+            if (shouldPersist || now - lastPersistMs >= PERSIST_INTERVAL_MS) {
                 lastPersistMs = now
                 shouldPersist = true
-                daySnapshot = currentDay
-                bSnapshot = blockedToday
-                aSnapshot = allowedToday
-            } else {
-                daySnapshot = currentDay
-                bSnapshot = blockedToday
-                aSnapshot = allowedToday
             }
+            daySnapshot = currentDay
+            bSnapshot = blockedToday
+            aSnapshot = allowedToday
         }
 
-        _logs.value = snapshotLogs
-        _stats.value = snapshotStats
+        snapshotLogs?.let { _logs.value = it }
+        snapshotStats?.let { _stats.value = it }
 
         if (shouldPersist) {
             prefs.edit()
@@ -131,6 +142,39 @@ class DnsLogStore(context: Context) {
                 .putLong("allowed_today", aSnapshot)
                 .apply()
         }
+    }
+
+    fun flushUiSnapshot() {
+        val logsCopy: List<DnsLogEntry>
+        val statsCopy: DnsStats
+        synchronized(lock) {
+            lastUiEmitMs = System.currentTimeMillis()
+            logsCopy = entries.toList()
+            statsCopy = DnsStats(
+                blockedToday = blockedToday,
+                allowedToday = allowedToday,
+                perAppBlocked = perAppBlocked.toMap()
+            )
+        }
+        _logs.value = logsCopy
+        _stats.value = statsCopy
+    }
+
+    fun flushStatsToDisk() {
+        val daySnapshot: String
+        val bSnapshot: Long
+        val aSnapshot: Long
+        synchronized(lock) {
+            lastPersistMs = System.currentTimeMillis()
+            daySnapshot = currentDay
+            bSnapshot = blockedToday
+            aSnapshot = allowedToday
+        }
+        prefs.edit()
+            .putString("day", daySnapshot)
+            .putLong("blocked_today", bSnapshot)
+            .putLong("allowed_today", aSnapshot)
+            .apply()
     }
 
     fun clearLogs() {
@@ -157,5 +201,7 @@ class DnsLogStore(context: Context) {
 
     companion object {
         private const val MAX_ENTRIES = 500
+        private const val UI_THROTTLE_MS = 200L
+        private const val PERSIST_INTERVAL_MS = 60_000L
     }
 }

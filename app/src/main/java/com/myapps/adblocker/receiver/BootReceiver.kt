@@ -20,7 +20,7 @@ class BootReceiver : BroadcastReceiver() {
 
         val app = context.applicationContext as? AdBlockerApp ?: return
         val settings = app.preferences.current
-        if (!settings.startOnBoot || !settings.shieldEnabled || settings.selectedPackages.isEmpty()) {
+        if (!settings.startOnBoot || !settings.shieldEnabled || !settings.hasAnySelectedApp) {
             return
         }
 

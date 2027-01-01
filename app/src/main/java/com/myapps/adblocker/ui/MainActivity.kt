@@ -52,13 +52,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as com.myapps.adblocker.AdBlockerApp).logStore.isUiActive = true
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.checkPrivateDns()
     }
 
+    override fun onStop() {
+        (application as com.myapps.adblocker.AdBlockerApp).logStore.isUiActive = false
+        super.onStop()
+    }
+
     private fun requestStartWithNotificationCheck() {
-        if (viewModel.preferences.value.selectedPackages.isEmpty()) {
+        if (!viewModel.preferences.value.hasAnySelectedApp) {
             viewModel.startVpnService()
             return
         }

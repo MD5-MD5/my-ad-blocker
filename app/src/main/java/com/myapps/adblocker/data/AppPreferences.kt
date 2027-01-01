@@ -75,10 +75,30 @@ val COMMUNITY_BLOCKLISTS = listOf(
     )
 )
 
+enum class ShieldMode(val label: String, val subtitle: String) {
+    AD_SHIELD(
+        "Ad Shield",
+        "Blocks ads on Ads apps (ultra-low battery DNS filter); blocks DNS on No Internet apps"
+    ),
+    INTERNET_CUTOFF(
+        "Internet Cutoff",
+        "100% full IPv4/IPv6/TCP/UDP sinkhole for No Internet apps (zero leaks, ultra-low battery)"
+    )
+}
+
+enum class AppProtectionMode {
+    OFF,
+    AD_BLOCK,
+    NO_INTERNET
+}
+
 data class AppSettingsSnapshot(
     val shieldEnabled: Boolean = false,
+    val shieldMode: ShieldMode = ShieldMode.AD_SHIELD,
     val pauseUntilMs: Long = 0L,
     val selectedPackages: Set<String> = emptySet(),
+    val internetBlockedPackages: Set<String> = emptySet(),
+    val strictAdPackages: Set<String> = emptySet(),
     val userAllowDomains: Set<String> = emptySet(),
     val userBlockDomains: Set<String> = emptySet(),
     val bundledListEnabled: Boolean = true,
@@ -89,7 +109,16 @@ data class AppSettingsSnapshot(
     val appAttributionEnabled: Boolean = true,
     val startOnBoot: Boolean = true,
     val showSystemApps: Boolean = false
-)
+) {
+    fun modeFor(packageName: String): AppProtectionMode = when {
+        packageName in internetBlockedPackages -> AppProtectionMode.NO_INTERNET
+        packageName in selectedPackages -> AppProtectionMode.AD_BLOCK
+        else -> AppProtectionMode.OFF
+    }
+
+    val hasAnySelectedApp: Boolean
+        get() = selectedPackages.isNotEmpty() || internetBlockedPackages.isNotEmpty()
+}
 
 class AppPreferences(context: Context) {
 
@@ -123,10 +152,17 @@ class AppPreferences(context: Context) {
         val upstreamMode = runCatching { UpstreamDnsMode.valueOf(upstreamName!!) }
             .getOrDefault(UpstreamDnsMode.AUTO)
 
+        val shieldModeName = prefs.getString(KEY_SHIELD_MODE, ShieldMode.AD_SHIELD.name)
+        val shieldMode = runCatching { ShieldMode.valueOf(shieldModeName!!) }
+            .getOrDefault(ShieldMode.AD_SHIELD)
+
         return AppSettingsSnapshot(
             shieldEnabled = prefs.getBoolean(KEY_SHIELD_ENABLED, false),
+            shieldMode = shieldMode,
             pauseUntilMs = prefs.getLong(KEY_PAUSE_UNTIL, 0L),
             selectedPackages = prefs.getStringSet(KEY_SELECTED_APPS, emptySet())?.toSet() ?: emptySet(),
+            internetBlockedPackages = prefs.getStringSet(KEY_INTERNET_BLOCKED_APPS, emptySet())?.toSet() ?: emptySet(),
+            strictAdPackages = prefs.getStringSet(KEY_STRICT_AD_APPS, emptySet())?.toSet() ?: emptySet(),
             userAllowDomains = prefs.getStringSet(KEY_USER_ALLOW, emptySet())?.toSet() ?: emptySet(),
             userBlockDomains = prefs.getStringSet(KEY_USER_BLOCK, emptySet())?.toSet() ?: emptySet(),
             bundledListEnabled = prefs.getBoolean(KEY_BUNDLED_ENABLED, true),
@@ -154,10 +190,46 @@ class AppPreferences(context: Context) {
         putLong(KEY_PAUSE_UNTIL, timestampMs)
     }
 
-    fun setAppSelected(packageName: String, selected: Boolean) = update {
-        val next = current.selectedPackages.toMutableSet()
-        if (selected) next.add(packageName) else next.remove(packageName)
-        putStringSet(KEY_SELECTED_APPS, next)
+    fun setShieldMode(mode: ShieldMode) = update {
+        putString(KEY_SHIELD_MODE, mode.name)
+    }
+
+    fun setAppProtectionMode(packageName: String, mode: AppProtectionMode) = update {
+        val adApps = current.selectedPackages.toMutableSet()
+        val netBlocked = current.internetBlockedPackages.toMutableSet()
+        val strictApps = current.strictAdPackages.toMutableSet()
+        when (mode) {
+            AppProtectionMode.OFF -> {
+                adApps.remove(packageName)
+                netBlocked.remove(packageName)
+                strictApps.remove(packageName)
+            }
+            AppProtectionMode.AD_BLOCK -> {
+                adApps.add(packageName)
+                netBlocked.remove(packageName)
+            }
+            AppProtectionMode.NO_INTERNET -> {
+                netBlocked.add(packageName)
+                adApps.remove(packageName)
+                strictApps.remove(packageName)
+            }
+        }
+        putStringSet(KEY_SELECTED_APPS, adApps)
+        putStringSet(KEY_INTERNET_BLOCKED_APPS, netBlocked)
+        putStringSet(KEY_STRICT_AD_APPS, strictApps)
+    }
+
+    fun setStrictAdsEnabled(packageName: String, enabled: Boolean) = update {
+        val strictApps = current.strictAdPackages.toMutableSet()
+        if (enabled) strictApps.add(packageName) else strictApps.remove(packageName)
+        putStringSet(KEY_STRICT_AD_APPS, strictApps)
+    }
+
+    fun setAppSelected(packageName: String, selected: Boolean) {
+        setAppProtectionMode(
+            packageName,
+            if (selected) AppProtectionMode.AD_BLOCK else AppProtectionMode.OFF
+        )
     }
 
     fun addUserAllowDomain(rawDomain: String): Boolean {
@@ -239,8 +311,11 @@ class AppPreferences(context: Context) {
     companion object {
         private const val PREFS_NAME = "adblocker_prefs"
         private const val KEY_SHIELD_ENABLED = "shield_enabled"
+        private const val KEY_SHIELD_MODE = "shield_mode"
         private const val KEY_PAUSE_UNTIL = "pause_until_ms"
         private const val KEY_SELECTED_APPS = "selected_apps"
+        private const val KEY_INTERNET_BLOCKED_APPS = "internet_blocked_apps"
+        private const val KEY_STRICT_AD_APPS = "strict_ad_apps"
         private const val KEY_USER_ALLOW = "user_allow"
         private const val KEY_USER_BLOCK = "user_block"
         private const val KEY_BUNDLED_ENABLED = "bundled_enabled"
